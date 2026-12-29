@@ -658,7 +658,9 @@ export class V4MqttClient {
           () => {
             clearTimeout(timeout);
           },
-        );
+        ).catch(() => {
+          // The original publish promise carries the error.
+        });
       },
     );
 

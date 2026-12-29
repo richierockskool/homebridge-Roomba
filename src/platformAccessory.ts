@@ -262,9 +262,23 @@ export class RoombaAccessory {
       // Do not interrupt a targeted room cleaning mission.
       if (this.activeRoomId !== undefined) {
 
+        const activeRoomId = this.activeRoomId;
+
         this.platform.log.info(
           'Ignoring general STOP: targeted room cleaning is active.',
         );
+
+        setImmediate(() => {
+          if (
+            this.activeRoomId === activeRoomId &&
+            this.controller.getState().isCleaning
+          ) {
+            this.cleaningService.updateCharacteristic(
+              this.platform.Characteristic.On,
+              true,
+            );
+          }
+        });
 
         return;
       }
@@ -415,6 +429,9 @@ export class RoombaAccessory {
             room.name,
             value,
           );
+        })
+        .onGet(() => {
+          return this.activeRoomId === room.id;
         });
 
       // Track the NEW service for cleaning-state updates.
@@ -569,6 +586,15 @@ export class RoombaAccessory {
     this.platform.log.debug(
       `Room switch OFF ignored: ${roomName} [${roomId}]`,
     );
+
+    setImmediate(() => {
+      if (this.activeRoomId === roomId) {
+        this.roomServices.get(roomId)?.updateCharacteristic(
+          this.platform.Characteristic.On,
+          true,
+        );
+      }
+    });
 
     return;
   }
