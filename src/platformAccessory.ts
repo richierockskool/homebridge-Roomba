@@ -29,8 +29,25 @@ export class RoombaAccessory {
     new Map<string, PlatformAccessory>(); 
   private readonly dockService: Service;
   private readonly batteryService: Service;
-  private lastCleaningState = false;
+  private roomCleaningConfirmed = false;
   private activeRoomId?: string;
+
+  private connectionRetryTimer?: ReturnType<typeof setTimeout>;
+
+  private connectionPromise?: Promise<void>;
+
+  private shuttingDown = false;
+
+  private readonly connectionRetryDelayMs = 30_000;
+  private roomRetryTimer?: ReturnType<typeof setTimeout>;
+
+  private roomRefreshInProgress = false;
+
+  private roomRefreshAttempts = 0;
+
+  private readonly roomRetryDelayMs = 30_000;
+
+  private readonly maxUncachedRoomRefreshAttempts = 3;
 
   constructor(
   private readonly platform: RoombaPlatform,
@@ -154,6 +171,9 @@ export class RoombaAccessory {
       )
       .onSet(
         this.setDock.bind(this),
+      )
+      .onGet(
+        this.getDock.bind(this),
       );
 
     this.platform.api.updatePlatformAccessories([
@@ -195,6 +215,47 @@ export class RoombaAccessory {
       'Battery',
     );
 
+    // Battery characteristics must report unavailable
+    // until live robot communication is ready.
+    this.batteryService
+      .getCharacteristic(
+        this.platform.Characteristic.BatteryLevel,
+      )
+      .onGet(() => {
+
+        this.ensureRobotReady();
+
+        return this.controller.getState().batteryLevel;
+
+      });
+
+    this.batteryService
+      .getCharacteristic(
+        this.platform.Characteristic.StatusLowBattery,
+      )
+      .onGet(() => {
+
+        this.ensureRobotReady();
+
+        return this.controller.getState().batteryLevel <= 20
+          ? this.platform.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW
+          : this.platform.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL;
+
+      });
+
+    this.batteryService
+      .getCharacteristic(
+        this.platform.Characteristic.ChargingState,
+      )
+      .onGet(() => {
+
+        this.ensureRobotReady();
+
+        return this.controller.getState().isCharging
+          ? this.platform.Characteristic.ChargingState.CHARGING
+          : this.platform.Characteristic.ChargingState.NOT_CHARGING;
+
+      });
     /**
      * Listen for all state updates from RoombaController.
      */
@@ -206,24 +267,260 @@ export class RoombaAccessory {
       `Roomba accessory ready: ${this.accessory.displayName}`,
       `Robot ID: ${this.robotBlid}`,
     );
-    void this.controller
-      .connect()
-      .then(() => {
+    void this.connectRobot();
+  }
 
-        this.configureRoomServices();
+  /**
+ * Establish the initial robot connection without
+ * allowing overlapping connection attempts.
+ */
+  private async connectRobot(): Promise<void> {
 
-      })
-      .catch((error: unknown) => {
+    if (
+      this.shuttingDown ||
+    this.connectionPromise
+    ) {
+      return;
+    }
 
-        const message =
+    if (this.connectionRetryTimer) {
+      clearTimeout(this.connectionRetryTimer);
+      this.connectionRetryTimer = undefined;
+    }
+
+    const connection = this.performRobotConnection();
+
+    this.connectionPromise = connection;
+
+    try {
+
+      await connection;
+
+    } finally {
+
+      if (this.connectionPromise === connection) {
+        this.connectionPromise = undefined;
+      }
+
+    }
+  }
+
+  /**
+ * Attempt connection and schedule recovery on failure.
+ */
+  private async performRobotConnection(): Promise<void> {
+
+    try {
+
+      await this.controller.connect();
+
+      if (this.shuttingDown) {
+        return;
+      }
+
+      this.configureRoomServices();
+
+      this.scheduleRoomRefresh();
+
+      this.platform.log.info(
+        `${this.robotName}: Roomba connection established.`,
+      );
+
+    } catch (error) {
+
+      if (this.shuttingDown) {
+        return;
+      }
+
+      const message =
       error instanceof Error
         ? error.message
         : String(error);
 
-        this.platform.log.error(
-          `Roomba connection failed: ${message}`,
+      this.platform.log.error(
+        `${this.robotName}: Roomba connection failed: ${message}`,
+      );
+
+      if (!this.connectionRetryTimer) {
+
+        this.platform.log.warn(
+          `${this.robotName}: Connection will retry in 30 seconds.`,
         );
-      });
+
+        this.connectionRetryTimer = setTimeout(() => {
+
+          this.connectionRetryTimer = undefined;
+
+          void this.connectRobot();
+
+        }, this.connectionRetryDelayMs);
+
+      }
+
+    }
+  }
+
+  /**
+ * Determine whether this robot has existing
+ * cached HomeKit room accessories.
+ */
+  private hasCachedRoomAccessories(): boolean {
+
+    for (const accessory of this.platform.accessories.values()) {
+
+      const control = accessory.context.roombaControl as
+      | {
+          robotBlid?: string;
+          controlId?: string;
+        }
+      | undefined;
+
+      if (
+        control?.robotBlid === this.robotBlid &&
+      control.controlId?.startsWith('room-')
+      ) {
+        return true;
+      }
+
+    }
+
+    return false;
+  }
+
+  private scheduleRoomRefresh(): void {
+
+    if (
+      this.shuttingDown ||
+    this.roomRetryTimer ||
+    this.roomRefreshInProgress ||
+    this.controller.getRooms().length > 0
+    ) {
+      return;
+    }
+
+    if (
+      !this.hasCachedRoomAccessories() &&
+    this.roomRefreshAttempts >=
+      this.maxUncachedRoomRefreshAttempts
+    ) {
+      return;
+    }
+
+    this.platform.log.info(
+      `${this.robotName}: Smart Map discovery will retry in 30 seconds.`,
+    );
+
+    this.roomRetryTimer = setTimeout(() => {
+
+      this.roomRetryTimer = undefined;
+
+      void this.retryRoomDiscovery();
+
+    }, this.roomRetryDelayMs);
+  }
+
+  private async retryRoomDiscovery(): Promise<void> {
+
+    if (
+      this.shuttingDown ||
+    this.roomRefreshInProgress
+    ) {
+      return;
+    }
+
+    if (!this.controller.isReady()) {
+
+      this.scheduleRoomRefresh();
+
+      return;
+    }
+
+    this.roomRefreshInProgress = true;
+    this.roomRefreshAttempts++;
+
+    try {
+
+      await this.controller.refreshRooms();
+
+      if (this.shuttingDown) {
+        return;
+      }
+
+      if (this.controller.getRooms().length > 0) {
+
+        this.configureRoomServices();
+
+        this.platform.log.info(
+          `${this.robotName}: Smart Map recovery completed.`,
+        );
+
+      }
+
+    } catch (error) {
+
+      if (!this.shuttingDown) {
+
+        const message =
+        error instanceof Error
+          ? error.message
+          : String(error);
+
+        this.platform.log.warn(
+          `${this.robotName}: Smart Map refresh failed: ${message}`,
+        );
+
+      }
+
+    } finally {
+
+      this.roomRefreshInProgress = false;
+
+      this.scheduleRoomRefresh();
+
+    }
+  }
+  public async shutdown(): Promise<void> {
+
+    if (this.shuttingDown) {
+      return;
+    }
+
+    this.shuttingDown = true;
+
+    if (this.roomRetryTimer) {
+      clearTimeout(this.roomRetryTimer);
+      this.roomRetryTimer = undefined;
+    }
+
+    if (this.connectionRetryTimer) {
+      clearTimeout(this.connectionRetryTimer);
+      this.connectionRetryTimer = undefined;
+    }
+
+    if (this.connectionPromise) {
+      try {
+        await this.connectionPromise;
+      } catch {
+      // Continue releasing the robot during shutdown.
+      }
+    }
+
+    await this.controller.disconnect();
+  }
+  /**
+   * Reject HomeKit requests while this robot's
+   * communication is unavailable.
+   */
+  private ensureRobotReady(): void {
+
+    if (
+      this.shuttingDown ||
+      !this.controller.isReady()
+    ) {
+      throw new this.platform.api.hap.HapStatusError(
+        this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
+    }
   }
 
   /**
@@ -232,6 +529,8 @@ export class RoombaAccessory {
   private async setCleaning(
     value: CharacteristicValue,
   ) {
+
+    this.ensureRobotReady();
 
     this.platform.log.info(
       `HomeKit Cleaning SET received: ${String(value)}`,
@@ -310,11 +609,26 @@ export class RoombaAccessory {
   private async getCleaning():
     Promise<CharacteristicValue> {
 
+    this.ensureRobotReady();
+
     return this.controller
       .getState()
       .isCleaning;
   }
 
+  /**
+   * Return the current docking switch value
+   * only while robot communication is available.
+   */
+  private getDock(): CharacteristicValue {
+
+    this.ensureRobotReady();
+
+    return this.dockService
+      .getCharacteristic(
+        this.platform.Characteristic.On,
+      ).value ?? false;
+  }
   /**
    * Return-to-dock switch.
    *
@@ -324,6 +638,8 @@ export class RoombaAccessory {
   private async setDock(
     value: CharacteristicValue,
   ): Promise<void> {
+
+    this.ensureRobotReady();
 
     const requestedOn = value as boolean;
 
@@ -431,6 +747,8 @@ export class RoombaAccessory {
           );
         })
         .onGet(() => {
+          this.ensureRobotReady();
+
           return this.activeRoomId === room.id;
         });
 
@@ -524,8 +842,10 @@ export class RoombaAccessory {
     value: CharacteristicValue,
   ): Promise<void> {
 
+    this.ensureRobotReady();
+
     const requestedOn =
-    value as boolean;
+      value as boolean;
 
     this.platform.log.info(
       `HomeKit room SET received: ${roomName} [${roomId}] = ${String(requestedOn)}`,
@@ -551,7 +871,9 @@ export class RoombaAccessory {
      * That blocks duplicate async SET callbacks immediately.
      */
       this.activeRoomId =
-      roomId;
+  roomId;
+
+      this.roomCleaningConfirmed = false;
 
       try {
 
@@ -562,7 +884,9 @@ export class RoombaAccessory {
       } catch (error) {
 
         this.activeRoomId =
-        undefined;
+    undefined;
+
+        this.roomCleaningConfirmed = false;
 
         throw error;
       }
@@ -616,29 +940,34 @@ export class RoombaAccessory {
       state.isCleaning,
     );
     /**
- * When a cleaning mission finishes, reset all
- * mapped-room switches back to OFF.
- *
- * This only fires on a real cleaning -> idle transition,
- * so the selected room remains ON while the mission runs.
- */
+     * Remember that the targeted room mission has
+     * entered an active cleaning state.
+     *
+     * Preserve this confirmation through intermediate
+     * phases, including automatic bin emptying.
+     */
     if (
       this.activeRoomId !== undefined &&
-  this.lastCleaningState &&
-  !state.isCleaning &&
-  (state.isDocked || state.isCharging)
+      state.isCleaning
     ) {
+      this.roomCleaningConfirmed = true;
+    }
 
-      /**
-   * Clear this BEFORE updating HomeKit.
-   * If HomeKit sends an OFF callback in response,
-   * setRoomCleaning() will safely ignore it.
-   */
-      this.activeRoomId =
-    undefined;
+    /**
+     * Reset room switches only after a confirmed
+     * cleaning mission has stopped and reached its dock.
+     */
+    if (
+      this.activeRoomId !== undefined &&
+      this.roomCleaningConfirmed &&
+      !state.isCleaning &&
+      (state.isDocked || state.isCharging)
+    ) {
+      // Clear mission tracking before updating HomeKit.
+      this.activeRoomId = undefined;
+      this.roomCleaningConfirmed = false;
 
       for (const service of this.roomServices.values()) {
-
         service.updateCharacteristic(
           this.platform.Characteristic.On,
           false,
@@ -649,9 +978,6 @@ export class RoombaAccessory {
         'Roomba room cleaning completed; room switches reset to OFF.',
       );
     }
-
-    this.lastCleaningState =
-  state.isCleaning;
 
     this.batteryService.updateCharacteristic(
       this.platform.Characteristic.BatteryLevel,

@@ -29,6 +29,17 @@ export class RoombaPlatform implements DynamicPlatformPlugin {
 
   public readonly accessories: Map<string, PlatformAccessory> = new Map();
 
+  private readonly robotAccessories =
+    new Map<string, RoombaAccessory>();
+
+  private discoveryRetryTimer?: ReturnType<typeof setTimeout>;
+
+  private discoveryInProgress = false;
+
+  private shuttingDown = false;
+
+  private readonly discoveryRetryDelayMs = 30_000;
+
   /**
  * Remove standalone Roomba control accessories
  * that are no longer present in the current Smart Map.
@@ -140,16 +151,28 @@ export class RoombaPlatform implements DynamicPlatformPlugin {
     this.api.on('didFinishLaunching', () => {
       this.log.info('Homebridge finished launching.');
 
-      void this.discoverRoombas().catch(error => {
-        const message =
-      error instanceof Error
-        ? error.message
-        : String(error);
+      void this.runDiscovery();
+    });
 
-        this.log.error(
-          `Roomba discovery failed: ${message}`,
-        );
-      });
+    this.api.on('shutdown', () => {
+      this.shuttingDown = true;
+
+      if (this.discoveryRetryTimer) {
+        clearTimeout(this.discoveryRetryTimer);
+        this.discoveryRetryTimer = undefined;
+      }
+
+      for (const robotAccessory of this.robotAccessories.values()) {
+
+        void robotAccessory.shutdown().catch(error => {
+
+          this.log.error(
+            `Roomba shutdown failed: ${String(error)}`,
+          );
+
+        });
+
+      }
     });
   }
   /**
@@ -161,10 +184,60 @@ export class RoombaPlatform implements DynamicPlatformPlugin {
       accessory.displayName,
     );
 
+    // Cached accessories must report unavailable until
+    // their live robot handlers have been installed.
+    this.configureUnavailableAccessory(accessory);
+
     this.accessories.set(
       accessory.UUID,
       accessory,
     );
+  }
+
+  /**
+   * Protect cached controls while authentication,
+   * discovery and robot connection are pending.
+   *
+   * Live handlers replace these temporary handlers
+   * when the corresponding robot becomes available.
+   */
+  private configureUnavailableAccessory(
+    accessory: PlatformAccessory,
+  ): void {
+
+    const unavailable = (): never => {
+      throw new this.api.hap.HapStatusError(
+        this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
+    };
+
+    for (const service of accessory.services) {
+
+      if (service.UUID === this.Service.Switch.UUID) {
+
+        service
+          .getCharacteristic(this.Characteristic.On)
+          .onGet(unavailable)
+          .onSet(unavailable);
+
+      }
+
+      if (service.UUID === this.Service.Battery.UUID) {
+
+        service
+          .getCharacteristic(this.Characteristic.BatteryLevel)
+          .onGet(unavailable);
+
+        service
+          .getCharacteristic(this.Characteristic.ChargingState)
+          .onGet(unavailable);
+
+        service
+          .getCharacteristic(this.Characteristic.StatusLowBattery)
+          .onGet(unavailable);
+
+      }
+    }
   }
 
   /**
@@ -176,6 +249,70 @@ export class RoombaPlatform implements DynamicPlatformPlugin {
   /**
    * Discover and register each Roomba independently.
    */
+  private async runDiscovery(): Promise<void> {
+
+    if (
+      this.shuttingDown ||
+    this.discoveryInProgress
+    ) {
+      return;
+    }
+
+    if (this.discoveryRetryTimer) {
+      clearTimeout(this.discoveryRetryTimer);
+      this.discoveryRetryTimer = undefined;
+    }
+
+    this.discoveryInProgress = true;
+
+    try {
+
+      await this.discoverRoombas();
+
+    } catch (error) {
+
+      if (!this.shuttingDown) {
+
+        const message =
+        error instanceof Error
+          ? error.message
+          : String(error);
+
+        this.log.error(
+          `Roomba discovery failed: ${message}`,
+        );
+
+        this.scheduleDiscoveryRetry();
+      }
+
+    } finally {
+
+      this.discoveryInProgress = false;
+
+    }
+  }
+
+  private scheduleDiscoveryRetry(): void {
+
+    if (
+      this.shuttingDown ||
+    this.discoveryRetryTimer
+    ) {
+      return;
+    }
+
+    this.log.warn(
+      'Roomba discovery will retry in 30 seconds.',
+    );
+
+    this.discoveryRetryTimer = setTimeout(() => {
+
+      this.discoveryRetryTimer = undefined;
+
+      void this.runDiscovery();
+
+    }, this.discoveryRetryDelayMs);
+  }
   private async discoverRoombas(): Promise<void> {
 
     const email =
@@ -203,6 +340,10 @@ export class RoombaPlatform implements DynamicPlatformPlugin {
     );
 
     const session = await authentication.authenticate();
+
+    if (this.shuttingDown) {
+      return;
+    }
     
 
     this.log.info(
@@ -210,11 +351,18 @@ export class RoombaPlatform implements DynamicPlatformPlugin {
     );
 
     if (session.robots.length === 0) {
-      this.log.warn('No Roomba robots discovered.');
-      return;
+      throw new Error('No Roomba robots discovered.');
     }
 
     for (const robot of session.robots) {
+
+      if (this.shuttingDown) {
+        return;
+      }
+
+      if (this.robotAccessories.has(robot.blid)) {
+        continue;
+      }
 
       const isLittleBob =
         robot.blid ===
@@ -293,11 +441,16 @@ export class RoombaPlatform implements DynamicPlatformPlugin {
         );
       }
 
-      new RoombaAccessory(
+      const robotAccessory = new RoombaAccessory(
         this,
         accessory,
         robot.blid,
         accessoryName,
+      );
+
+      this.robotAccessories.set(
+        robot.blid,
+        robotAccessory,
       );
     }
   }

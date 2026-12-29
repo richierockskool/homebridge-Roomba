@@ -49,6 +49,7 @@ export class CloudV4Transport implements RoombaTransport {
   private acquiredRobotBlid?: string;
   private unsubscribeMqtt?: () => void;
   private mapClient?: V4MapClient;
+  private mapRefreshPromise?: Promise<void>;
 
   private connected = false;
   private reconnectPromise?: Promise<void>;
@@ -128,7 +129,23 @@ export class CloudV4Transport implements RoombaTransport {
     robot,
   );
 
-    await this.mapClient.discoverRooms();
+    try {
+
+      await this.mapClient.discoverRooms();
+
+    } catch (error) {
+
+      const message =
+    error instanceof Error
+      ? error.message
+      : String(error);
+
+      this.log.warn(
+        `${robot.name}: Initial Smart Map discovery failed: ${message}. ` +
+    'Continuing MQTT connection without room information.',
+      );
+
+    }
 
     this.mqttManager = mqttManager;
 
@@ -158,6 +175,19 @@ export class CloudV4Transport implements RoombaTransport {
 
     this.log.info(
       `Cloud V4 transport fully connected to ${robot.name} (${robot.sku}).`,
+    );
+  }
+  /**
+   * Check live MQTT readiness for this individual robot.
+   */
+  public isReady(): boolean {
+
+    return (
+      this.connected &&
+      this.acquiredRobotBlid !== undefined &&
+      this.mqttManager?.isRobotReady(
+        this.acquiredRobotBlid,
+      ) === true
     );
   }
 
@@ -258,6 +288,92 @@ export class CloudV4Transport implements RoombaTransport {
   public getRooms(): V4Room[] {
 
     return this.mapClient?.getRooms() ?? [];
+  }
+  /**
+ * Refresh Smart Map information using fresh
+ * authentication without disturbing MQTT.
+ */
+  public async refreshRooms(): Promise<void> {
+
+    if (this.mapRefreshPromise) {
+      return this.mapRefreshPromise;
+    }
+
+    const refresh = this.performRoomRefresh();
+
+    this.mapRefreshPromise = refresh;
+
+    try {
+
+      await refresh;
+
+    } finally {
+
+      if (this.mapRefreshPromise === refresh) {
+        this.mapRefreshPromise = undefined;
+      }
+
+    }
+  }
+
+  private async performRoomRefresh(): Promise<void> {
+
+    if (!this.connected) {
+      throw new Error(
+        'Cannot refresh Smart Map while disconnected.',
+      );
+    }
+
+    const acquiredRobotBlid = this.acquiredRobotBlid;
+    const previousMapClient = this.mapClient;
+
+    const session =
+    await this.authentication.authenticate();
+
+    const robot = session.robots.find(
+      candidate =>
+        candidate.blid === acquiredRobotBlid,
+    );
+
+    if (!robot) {
+      throw new Error(
+        'Roomba was not found during Smart Map refresh.',
+      );
+    }
+
+    if (
+      !this.connected ||
+    this.acquiredRobotBlid !== acquiredRobotBlid ||
+    this.mapClient !== previousMapClient
+    ) {
+      return;
+    }
+
+    const mapClient = new V4MapClient(
+      this.log,
+      session,
+      robot,
+    );
+
+    await mapClient.discoverRooms();
+
+    // Preserve existing map information when
+    // discovery returns no usable rooms.
+    if (mapClient.getRooms().length === 0) {
+      return;
+    }
+
+    // Reject results belonging to an obsolete
+    // transport connection or map client.
+    if (
+      !this.connected ||
+    this.acquiredRobotBlid !== acquiredRobotBlid ||
+    this.mapClient !== previousMapClient
+    ) {
+      return;
+    }
+
+    this.mapClient = mapClient;
   }
 
   public async pauseCleaning(): Promise<void> {

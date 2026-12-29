@@ -40,6 +40,11 @@ export interface RoombaTransport {
    * Establish communication with the robot.
    */
   connect(): Promise<void>;
+    /**
+   * Return whether communication with this robot
+   * is currently available.
+   */
+  isReady(): boolean;
 
   /**
    * Cleanly close communication with the robot.
@@ -62,6 +67,11 @@ startRoomCleaning(
  * Return rooms discovered from the active Smart Map.
  */
 getRooms(): V4Room[];
+/**
+ * Refresh Smart Map information without
+ * restarting the robot's MQTT connection.
+ */
+refreshRooms(): Promise<void>;
   /**
    * Pause the current cleaning mission.
    */

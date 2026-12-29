@@ -39,6 +39,14 @@ export class V4MqttManager {
 
   private restorePromise?: Promise<void>;
 
+  private restorationRetryTimer?: ReturnType<typeof setTimeout>;
+
+  private readonly restorationRetryDelayMs = 30_000;
+
+  private readonly readyRobots = new Set<string>();
+
+  private connectionGeneration = 0;
+
   private renewalTimer?: ReturnType<typeof setTimeout>;
 
   private renewalPromise?: Promise<void>;
@@ -151,6 +159,18 @@ export class V4MqttManager {
 
     return this.robots.size;
   }
+  public isRobotReady(
+    robotBlid: string,
+  ): boolean {
+
+    return (
+      this.activeRobots.has(robotBlid) &&
+    this.readyRobots.has(robotBlid) &&
+    this.mqttClient?.isConnected() === true &&
+    !this.shutdownComplete &&
+    !this.disconnectPromise
+    );
+  }
   public async acquireRobot(
     robot: V4Robot,
   ): Promise<void> {
@@ -200,6 +220,7 @@ export class V4MqttManager {
           'Shared Roomba MQTT connection is unavailable.',
         );
       }
+      const connectionGeneration = this.connectionGeneration;
 
       await mqttClient.subscribeToRobotState(
         robot.blid,
@@ -217,7 +238,20 @@ export class V4MqttManager {
         );
       }
 
+      // Confirm that the shared connection has not changed
+      // while this robot's subscriptions were established.
+      if (
+        this.mqttClient !== mqttClient ||
+  this.connectionGeneration !== connectionGeneration ||
+  !mqttClient.isConnected()
+      ) {
+        throw new Error(
+          'Roomba MQTT connection changed during acquisition.',
+        );
+      }
+
       this.activeRobots.add(robot.blid);
+      this.readyRobots.add(robot.blid);
       // Start one shared authentication renewal timer
       // after the first robot becomes active.
       if (
@@ -273,6 +307,7 @@ export class V4MqttManager {
       }
     }
 
+    this.readyRobots.delete(robotBlid);
     this.activeRobots.delete(robotBlid);
 
     // Allow an in-progress credential renewal
@@ -329,6 +364,8 @@ export class V4MqttManager {
     try {
       const mqttClient = this.mqttClient;
 
+      this.invalidateConnectionReadiness();
+
       this.mqttClient = undefined;
 
       if (mqttClient) {
@@ -353,6 +390,14 @@ export class V4MqttManager {
     }
   }
   public connect(): Promise<void> {
+
+    // Allow an existing credential renewal to finish
+    // before starting another shared connection.
+    if (this.renewalPromise) {
+      return this.renewalPromise.then(() => {
+        return this.connect();
+      });
+    }
 
     if (this.connectPromise) {
       return this.connectPromise;
@@ -386,14 +431,20 @@ export class V4MqttManager {
         if (!this.mqttClient.isConnected()) {
           this.log.warn(
             'Shared Roomba MQTT client is disconnected. ' +
-      'Waiting for AWS IoT automatic reconnection.',
+    'Waiting for AWS IoT automatic reconnection.',
           );
+
+          await this.mqttClient.waitForConnection();
         }
 
         return;
       }
 
       await this.openConnection();
+
+      // Restore previously active robots if a new
+      // shared connection was established after a failure.
+      this.scheduleRestorationRetry();
 
     })();
 
@@ -436,21 +487,18 @@ export class V4MqttManager {
     command: string,
   ): Promise<void> {
 
-    if (!this.activeRobots.has(robotBlid)) {
+    const mqttClient = this.mqttClient;
+
+    if (
+      !mqttClient ||
+    !this.isRobotReady(robotBlid)
+    ) {
       throw new Error(
-        'Roomba does not have an active MQTT connection',
+        'Roomba MQTT communication is unavailable.',
       );
     }
 
-    if (!this.mqttClient) {
-      throw new Error(
-        'Shared Roomba MQTT connection is unavailable.',
-      );
-    }
-    await this.mqttClient.waitForConnection();
-
-
-    await this.mqttClient.sendCommand(
+    await mqttClient.sendCommand(
       command,
       robotBlid,
     );
@@ -462,20 +510,18 @@ export class V4MqttManager {
     roomId: string,
   ): Promise<void> {
 
-    if (!this.activeRobots.has(robotBlid)) {
+    const mqttClient = this.mqttClient;
+
+    if (
+      !mqttClient ||
+    !this.isRobotReady(robotBlid)
+    ) {
       throw new Error(
-        'Roomba does not have an active MQTT connection.',
+        'Roomba MQTT communication is unavailable.',
       );
     }
 
-    if (!this.mqttClient) {
-      throw new Error(
-        'Shared Roomba MQTT connection is unavailable.',
-      );
-    }
-    await this.mqttClient.waitForConnection();
-
-    await this.mqttClient.sendRoomCleaningCommand(
+    await mqttClient.sendRoomCleaningCommand(
       p2mapId,
       roomId,
       robotBlid,
@@ -518,6 +564,10 @@ export class V4MqttManager {
             this.renewalPromise = undefined;
           }
 
+          // Resume any subscription restoration deferred
+          // while credential renewal was in progress.
+          this.scheduleRestorationRetry();
+
           // Schedule the next renewal only while
           // robots still require the connection.
           if (
@@ -540,6 +590,9 @@ export class V4MqttManager {
             }
 
           }
+        })
+        .catch(() => {
+        // Prevent an unhandled background promise rejection.
         });
 
     }, delayMs);
@@ -582,6 +635,16 @@ export class V4MqttManager {
         // using the newly authenticated session.
       }
     }
+    // Allow an existing subscription restoration to finish
+    // before replacing the shared MQTT connection.
+    if (this.restorePromise) {
+      try {
+        await this.restorePromise;
+      } catch {
+        // Missing subscriptions will be restored
+        // using the renewed MQTT connection.
+      }
+    }
 
     // A robot may have been released while waiting.
     if (
@@ -608,6 +671,8 @@ export class V4MqttManager {
 
     // Stop the previous connection before creating another.
     const previousClient = this.mqttClient;
+
+    this.invalidateConnectionReadiness();
 
     this.mqttClient = undefined;
 
@@ -646,8 +711,7 @@ export class V4MqttManager {
       );
     }
 
-    // Restore both robots using the shared connection.
-    await this.restoreSubscriptions(mqttClient);
+
 
     this.log.info(
       'Shared Roomba MQTT authentication renewed successfully.',
@@ -673,26 +737,19 @@ export class V4MqttManager {
     // whenever AWS IoT reconnects.
     mqttClient.onReconnect(() => {
 
-      if (this.restorePromise) {
+      // Ignore reconnect events from an obsolete MQTT client.
+      if (
+        this.mqttClient !== mqttClient ||
+    this.shutdownComplete ||
+    this.disconnectPromise
+      ) {
         return;
       }
 
-      const restoration =
-    this.restoreSubscriptions(mqttClient);
+      this.invalidateConnectionReadiness();
 
-      this.restorePromise = restoration;
+      this.startSubscriptionRestoration();
 
-      void restoration
-        .catch((error) => {
-          this.log.error(
-            `Roomba MQTT subscription restoration failed: ${String(error)}`,
-          );
-        })
-        .finally(() => {
-          if (this.restorePromise === restoration) {
-            this.restorePromise = undefined;
-          }
-        });
     });
     mqttClient.onMessage((message) => {
 
@@ -716,18 +773,171 @@ export class V4MqttManager {
       throw error;
     }
   }
+  private scheduleRestorationRetry(): void {
+
+    if (
+      this.restorationRetryTimer ||
+    this.shutdownComplete ||
+    this.disconnectPromise ||
+    !this.mqttClient?.isConnected() ||
+    !Array.from(this.activeRobots).some(
+      robotBlid => !this.readyRobots.has(robotBlid),
+    )
+    ) {
+      return;
+    }
+
+    this.log.warn(
+      'Roomba MQTT subscription restoration will retry in 30 seconds.',
+    );
+
+    this.restorationRetryTimer = setTimeout(() => {
+
+      this.restorationRetryTimer = undefined;
+
+      this.startSubscriptionRestoration();
+
+    }, this.restorationRetryDelayMs);
+  }
+
+  private startSubscriptionRestoration(): void {
+
+    const mqttClient = this.mqttClient;
+
+    if (
+      !mqttClient ||
+    !mqttClient.isConnected() ||
+    this.shutdownComplete ||
+    this.disconnectPromise ||
+    this.restorePromise ||
+    this.renewalPromise
+    ) {
+      return;
+    }
+
+    if (this.restorationRetryTimer) {
+      clearTimeout(this.restorationRetryTimer);
+      this.restorationRetryTimer = undefined;
+    }
+
+    const restoration =
+    this.restoreSubscriptions(mqttClient);
+
+    this.restorePromise = restoration;
+
+    void restoration
+      .catch((error) => {
+
+        this.log.warn(
+          `Roomba MQTT subscription restoration incomplete: ${String(error)}`,
+        );
+
+      })
+      .finally(() => {
+
+        if (this.restorePromise === restoration) {
+          this.restorePromise = undefined;
+        }
+
+        this.scheduleRestorationRetry();
+
+      })
+      .catch(() => {
+      // Prevent an unhandled background promise rejection.
+      });
+  }
+  private invalidateConnectionReadiness(): void {
+
+    this.connectionGeneration++;
+
+    this.readyRobots.clear();
+
+    if (this.restorationRetryTimer) {
+      clearTimeout(this.restorationRetryTimer);
+      this.restorationRetryTimer = undefined;
+    }
+  }
   private async restoreSubscriptions(
     mqttClient: V4MqttClient,
   ): Promise<void> {
 
+    const generation = this.connectionGeneration;
+
+    const isCurrentConnection = (): boolean => {
+      return (
+        this.mqttClient === mqttClient &&
+      this.connectionGeneration === generation &&
+      mqttClient.isConnected() &&
+      !this.shutdownComplete &&
+      !this.disconnectPromise
+      );
+    };
+
     for (const robotBlid of this.activeRobots) {
 
-      await mqttClient.subscribeToRobotState(
-        robotBlid,
-      );
+      // Stop if the connection has changed.
+      if (!isCurrentConnection()) {
+        return;
+      }
 
-      await mqttClient.requestShadow(
-        robotBlid,
+      // Do not restore a robot that is already ready.
+      if (this.readyRobots.has(robotBlid)) {
+        continue;
+      }
+
+      try {
+
+        await mqttClient.subscribeToRobotState(
+          robotBlid,
+        );
+
+        if (
+          !isCurrentConnection() ||
+        !this.activeRobots.has(robotBlid)
+        ) {
+          continue;
+        }
+
+        await mqttClient.requestShadow(
+          robotBlid,
+        );
+
+        if (
+          isCurrentConnection() &&
+        this.activeRobots.has(robotBlid)
+        ) {
+
+          this.readyRobots.add(robotBlid);
+
+          const robotName =
+          this.robots.get(robotBlid)?.name ?? 'Roomba';
+
+          this.log.info(
+            `${robotName}: MQTT subscriptions restored.`,
+          );
+        }
+
+      } catch (error) {
+
+        const robotName =
+        this.robots.get(robotBlid)?.name ?? 'Roomba';
+
+        this.log.warn(
+          `${robotName}: MQTT subscription restoration failed: ${String(error)}`,
+        );
+
+      // Continue restoring the other active robots.
+      }
+    }
+
+    if (
+      isCurrentConnection() &&
+    Array.from(this.activeRobots).some(
+      robotBlid => !this.readyRobots.has(robotBlid),
+    )
+    ) {
+      throw new Error(
+        'One or more Roomba subscriptions require restoration.',
       );
     }
   }

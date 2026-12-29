@@ -166,15 +166,18 @@ export class V4MapClient {
     );
 
     const response =
-      await fetch(
-        requestUrl,
-        {
-          method:
-            'GET',
+  await fetch(
+    requestUrl,
+    {
+      method:
+        'GET',
 
-          headers,
-        },
-      );
+      headers,
+
+      signal:
+        AbortSignal.timeout(15_000),
+    },
+  );
 
     this.log.info(
       `Roomba V4 P2 map request returned HTTP ${response.status}.`,

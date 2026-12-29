@@ -93,6 +93,14 @@ export class RoombaController {
   public async disconnect(): Promise<void> {
     await this.transport.disconnect();
   }
+  /**
+   * Return the current communication readiness
+   * of this robot.
+   */
+  public isReady(): boolean {
+
+    return this.transport.isReady();
+  }
 
   public getState(): RoombaState {
 
@@ -144,6 +152,14 @@ export class RoombaController {
   public getRooms(): V4Room[] {
 
     return this.transport.getRooms();
+  }
+  /**
+ * Refresh the robot's Smart Map independently
+ * of its MQTT connection.
+ */
+  public async refreshRooms(): Promise<void> {
+
+    await this.transport.refreshRooms();
   }
 
   public async stopCleaning(): Promise<void> {

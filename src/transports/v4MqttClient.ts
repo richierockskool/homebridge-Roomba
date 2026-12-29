@@ -47,20 +47,42 @@ export class V4MqttClient {
       throw new Error('Roomba MQTT client is unavailable.');
     }
 
-    await new Promise<void>((resolve, reject) => {
+    let onConnectionSuccess: () => void = () => {};
 
-      const timeout = setTimeout(() => {
-        reject(
-          new Error('Timed out waiting for Roomba MQTT reconnection.'),
+    try {
+
+      await new Promise<void>((resolve, reject) => {
+
+        const timeout = setTimeout(() => {
+
+          reject(
+            new Error('Timed out waiting for Roomba MQTT reconnection.'),
+          );
+
+        }, timeoutMs);
+
+        onConnectionSuccess = (): void => {
+
+          clearTimeout(timeout);
+
+          resolve();
+        };
+
+        client.once(
+          'connectionSuccess',
+          onConnectionSuccess,
         );
-      }, timeoutMs);
 
-      client.once('connectionSuccess', () => {
-        clearTimeout(timeout);
-        resolve();
       });
 
-    });
+    } finally {
+
+      client.removeListener(
+        'connectionSuccess',
+        onConnectionSuccess,
+      );
+
+    }
   }
   private hasConnectedBefore = false;
 
@@ -132,10 +154,14 @@ export class V4MqttClient {
       10_000,
     );
 
+    builder.withOfflineQueueBehavior(
+      mqtt5.ClientOperationQueueBehavior.FailAllOnDisconnect,
+    );
+
     const client =
-      new mqtt5.Mqtt5Client(
-        builder.build(),
-      );
+  new mqtt5.Mqtt5Client(
+    builder.build(),
+  );
 
     this.client = client;
   
