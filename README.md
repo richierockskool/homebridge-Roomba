@@ -1,5 +1,6 @@
 # homebridge-roomba-pro
 
+[![certified-by-homebridge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/homebridge/plugins/latest/assets/badges/homebridge-roomba-pro.json&style=for-the-badge&logo=homebridge&logoColor=white)](https://github.com/homebridge/plugins/wiki/Certified-by-Homebridge)
 [![npm version](https://img.shields.io/npm/v/homebridge-roomba-pro.svg)](https://www.npmjs.com/package/homebridge-roomba-pro)
 [![npm downloads](https://img.shields.io/npm/dt/homebridge-roomba-pro.svg)](https://www.npmjs.com/package/homebridge-roomba-pro)
 [![Homebridge](https://img.shields.io/badge/Homebridge-Plugin-purple.svg)](https://homebridge.io)
