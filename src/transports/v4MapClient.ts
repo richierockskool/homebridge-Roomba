@@ -292,26 +292,42 @@ export class V4MapClient {
             room.room_id,
           );
 
+          if (!roomId) {
+            continue;
+          }
+
           const metadata =
           this.getObject(
             room.room_metadata,
           );
 
-          const roomName =
+          const regionType =
+          this.getString(
+            metadata?.region_type,
+          );
+
+          if (
+            regionType &&
+            regionType !== 'rid'
+          ) {
+            continue;
+          }
+
+          const explicitName =
           this.getString(
             metadata?.name,
           );
 
-          /**
-         * Only expose rooms which the user has
-         * actually named in the iRobot app.
-         */
-          if (
-            !roomId ||
-          !roomName
-          ) {
-            continue;
-          }
+          const roomType =
+          this.getString(
+            metadata?.type,
+          );
+
+          const roomName =
+            explicitName ??
+            (roomType
+              ? this.formatRoomType(roomType)
+              : `Room ${roomId}`);
 
           rooms.push({
             id:
@@ -361,6 +377,21 @@ export class V4MapClient {
     }
 
     return undefined;
+  }
+
+  private formatRoomType(
+    roomType: string,
+  ): string {
+
+    return roomType
+      .split(/[_-]+/)
+      .filter(part => part.length > 0)
+      .map(
+        part =>
+          part.charAt(0).toUpperCase() +
+          part.slice(1).toLowerCase(),
+      )
+      .join(' ');
   }
   public getMapInfo():
 V4MapInfo | undefined {
