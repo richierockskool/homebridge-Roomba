@@ -17,6 +17,7 @@
   "keywords": [
     "homebridge-plugin",
     "supports-hap",
+    "supports-matter",
     "homebridge",
     "roomba",
     "irobot",

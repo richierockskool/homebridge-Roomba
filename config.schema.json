@@ -38,6 +38,12 @@
         "type": "string",
         "default": "CA",
         "description": "Two-letter country code used for iRobot service discovery."
+      },
+      "enableMatter": {
+        "title": "Enable Matter (Robotic Vacuum Icon in iOS 18.3+)",
+        "type": "boolean",
+        "default": false,
+        "description": "Expose Roomba as a native Matter Robotic Vacuum Cleaner instead of HAP switches. Requires Homebridge v2 with Matter enabled on a Child Bridge."
       }
     }
   },
@@ -52,7 +58,8 @@
         "name",
         "email",
         "password",
-        "countryCode"
+        "countryCode",
+        "enableMatter"
       ]
     }
   ]
